@@ -34,7 +34,7 @@ from datetime import date, datetime, timedelta
 import httpx
 
 from .. import config, creds
-from ..rest import DhanRest
+from .dhan import S23Rest
 from . import barbell as BB, sector as SC, universe as U
 from . import indicators as I
 from .book import MAX_PENDING_SESSIONS, Book, Position, execute
@@ -44,7 +44,7 @@ from .store import Store
 log = logging.getLogger("s23")
 
 VERSION = "spec-1.0 (2026-10-29)"
-S23_BUILD = "2026-10-30-s23-v2"
+S23_BUILD = "2026-11-02-s23-v3"
 STRATS = {
     "barbell": {"name": "momentum_barbell_20", "label": "Momentum Barbell 20",
                 "capital": 200_000.0},
@@ -124,6 +124,20 @@ def liquidity_pass(adv_map: dict[str, float | None]) -> tuple[set[str], float]:
     return {s for s, v in valid.items() if v > cut}, cut
 
 
+class DuplicateConflict(RuntimeError):
+    """Dhan returned two DIFFERENT rows for the same date of one symbol."""
+    def __init__(self, sym: str, conflicts: list[dict]):
+        self.sym, self.conflicts = sym, conflicts
+        super().__init__(f"{sym}: two different rows for "
+                         f"{', '.join(c['date'] for c in conflicts)}")
+
+
+# More than this share of the active tradable list set aside for conflicting
+# rows means Dhan's data itself is broken (not one odd stock): halt instead
+# of trading a shrunken universe.
+BLOCKED_MAX_SHARE = 0.05
+
+
 def blank_state(sid: str) -> dict:
     cap = STRATS[sid]["capital"]
     return {"status": "WAITING_GO_LIVE", "halt_reason": None,
@@ -139,7 +153,7 @@ class StrategiesHub:
         base = os.path.dirname(config.DB_PATH) or "."
         self.db_path = os.path.join(base, "strategies.db")
         self.store = Store(self.db_path)
-        self.rest = DhanRest()                 # same class as Strategy 1, own instance
+        self.rest = S23Rest()                  # Strategy 1's class + raw timestamps, own instance
         self.http = httpx.AsyncClient(timeout=60.0)
         self.cal = NSECalendar.seed()
         self.state: dict[str, dict] = {sid: blank_state(sid) for sid in STRATS}
@@ -149,6 +163,8 @@ class StrategiesHub:
         self.slippage_bps = float(os.getenv("S23_SLIPPAGE_BPS", "0") or 0)
         self._lock = asyncio.Lock()
         self._tasks: list[asyncio.Task] = []
+        # symbol -> {date(s), rows as Dhan sent them, since, last_try}
+        self.blocked: dict[str, dict] = {}
 
     # ================================================================ boot
 
@@ -166,6 +182,8 @@ class StrategiesHub:
             st = await self.store.get_json(f"state:{sid}")
             if st:
                 self.state[sid] = {**blank_state(sid), **st}
+        self.blocked = await self.store.get_json("data_blocked", {}) or {}
+        await self._clear_old_duplicate_halts()
         await self._startup_integrity()
         self.status["boot"] = "ready"
         self._tasks.append(asyncio.create_task(self._loop(), name="s23-daily"))
@@ -325,16 +343,35 @@ class StrategiesHub:
 
     @staticmethod
     def _validate(sym: str, bars: list[dict]) -> tuple[list[dict], list[str], str | None]:
-        """(clean bars, warnings, fatal). Spec §6.5 / §7.6."""
-        seen, warn = set(), []
+        """(clean bars, warnings, fatal). Spec §6.5 / §7.6.
+
+        Two rows for one date (operator rule, 2 Nov 2026):
+          identical OHLC + volume -> keep one, log a warning;
+          different               -> DuplicateConflict (the stock is set aside,
+                                     or the strategy holding it halts)."""
+        warn: list[str] = []
+        by_date: dict[str, list[dict]] = {}
         for b in bars:
-            if b["date"] in seen:
-                return [], warn, f"{sym}: duplicate bars for {b['date']}"
-            seen.add(b["date"])
+            by_date.setdefault(b["date"], []).append(b)
+        dedup, conflicts = [], []
+        for d in sorted(by_date):
+            rows = by_date[d]
+            key = {(r["o"], r["h"], r["l"], r["c"], r.get("volume")) for r in rows}
+            if len(rows) > 1 and len(key) > 1:
+                conflicts.append({"date": d, "rows": [
+                    {k: r.get(k) for k in ("ts", "ist", "o", "h", "l", "c", "volume")}
+                    for r in rows]})
+                continue
+            if len(rows) > 1:
+                warn.append(f"{sym} {d}: {len(rows)} identical rows from Dhan — kept one")
+            dedup.append(rows[0])
+        if conflicts:
+            raise DuplicateConflict(sym, conflicts)
+        for b in dedup:
             if min(b["o"], b["h"], b["l"], b["c"]) <= 0:
                 return [], warn, f"{sym}: price <= 0 on {b['date']}"
         clean = []
-        for b in bars:
+        for b in dedup:
             if not (b["l"] <= b["o"] <= b["h"] and b["l"] <= b["c"] <= b["h"]):
                 warn.append(f"{sym} {b['date']}: OHLC inconsistent — bar dropped")
                 continue
@@ -355,7 +392,8 @@ class StrategiesHub:
     async def _instruments(self) -> list[tuple[str, str, bool]]:
         out = []
         rows = await self.universe_rows()
-        need = {s for s, r in rows.items() if r["active"]} | self._held()
+        held = self._held()
+        need = ({s for s, r in rows.items() if r["active"]} - set(self.blocked)) | held
         for s in sorted(need):
             sid = (rows.get(s) or {}).get("security_id")
             if sid:
@@ -364,16 +402,105 @@ class StrategiesHub:
             out.append((IDX_PREFIX + r["name"], r["security_id"], True))
         return out
 
+    # ---------------------------------------------- conflicting duplicate rows
+
+    async def _on_conflict(self, dc: "DuplicateConflict") -> None:
+        """Operator rule (2 Nov 2026): a stock with two DIFFERENT rows for one
+        date is set aside — no bars kept, never bought — and shown with both
+        rows. If a strategy HOLDS it, that strategy halts (its stop needs the
+        bar)."""
+        sym = dc.sym
+        holders = [sid for sid in STRATS
+                   if sym in self.state[sid]["book"]["positions"]]
+        if holders:
+            for sid in holders:
+                self._halt(sid, f"data: held stock {sym} has two different rows "
+                                f"for {', '.join(c['date'] for c in dc.conflicts)}"
+                                f" — check Data & Audit, then Resume")
+                await self._save_state(sid)
+            await self._audit(None, None, "duplicate_rows_held",
+                              {"symbol": sym, "holders": holders,
+                               "conflicts": dc.conflicts})
+            return
+        today = now_ist().date().isoformat()
+        new = sym not in self.blocked
+        self.blocked[sym] = {"conflicts": dc.conflicts,
+                             "since": (self.blocked.get(sym) or {}).get("since") or today,
+                             "last_try": today}
+        await self.store.delete_bars(sym)
+        await self.store.set_json("data_blocked", self.blocked)
+        if new:
+            log.warning("S23 set aside %s: %s", sym, dc)
+            await self._audit(None, None, "stock_set_aside_duplicate_rows",
+                              {"symbol": sym, "conflicts": dc.conflicts})
+
+    async def _retry_blocked(self, counts: dict) -> None:
+        """Once a day, refetch each set-aside stock; clean data brings it back."""
+        if not self.blocked:
+            return
+        today = now_ist().date().isoformat()
+        rows = await self.universe_rows()
+        for sym in sorted(self.blocked):
+            info = self.blocked[sym]
+            r = rows.get(sym) or {}
+            if not r.get("active"):
+                self.blocked.pop(sym)
+                await self._audit(None, None, "set_aside_dropped_left_index",
+                                  {"symbol": sym})
+                continue
+            if info.get("last_try") == today or not r.get("security_id"):
+                continue
+            try:
+                await self._fetch(sym, r["security_id"], HISTORY_BARS, False)
+            except DuplicateConflict as dc:
+                await self._on_conflict(dc)
+                continue
+            except Exception as exc:
+                info["last_try"] = today
+                log.warning("retry set-aside %s: %s", sym, exc)
+                continue
+            self.blocked.pop(sym, None)
+            await self._audit(None, None, "set_aside_cleared_clean_data",
+                              {"symbol": sym})
+            await asyncio.sleep(0.25)
+        await self.store.set_json("data_blocked", self.blocked)
+
+    async def _blocked_guard(self) -> str | None:
+        n_trad = len(await self._tradable())
+        nb = len([s for s in self.blocked if s not in U.EXCLUDED])
+        if nb > BLOCKED_MAX_SHARE * max(1, n_trad):
+            return (f"data: {nb} stocks have two different rows for one day "
+                    f"(limit {BLOCKED_MAX_SHARE:.0%} of {n_trad}) — Dhan data "
+                    f"problem, not trading on a shrunken list; see Data & Audit")
+        return None
+
+    async def _clear_old_duplicate_halts(self) -> None:
+        """Before the 2 Nov 2026 rule ANY duplicate halted both strategies.
+        Under the new rule a stock nobody holds is only set aside, so lift
+        those old halts when the strategy holds nothing."""
+        for sid, st in self.state.items():
+            if st["status"] == "HALTED" and "duplicate bars for" in (st["halt_reason"] or "") \
+                    and not st["book"]["positions"]:
+                old = st["halt_reason"]
+                st["status"] = "ACTIVE" if st["last_evaluated_bar_date"] else "WAITING_GO_LIVE"
+                st["halt_reason"] = None
+                await self._save_state(sid)
+                await self._audit(sid, None, "halt_lifted_duplicate_rule",
+                                  {"old_reason": old})
+
     async def backfill(self) -> None:
         if not creds.current.ok:
             return
         counts = await self.store.bar_counts()
+        await self._retry_blocked(counts)
         for sym, sid, is_idx in await self._instruments():
             if counts.get(sym, 0) >= HISTORY_BARS - 20:
                 continue
             try:
                 for w in await self._fetch(sym, sid, HISTORY_BARS, is_idx):
                     self.status["data"].setdefault("warnings", []).append(w)
+            except DuplicateConflict as dc:
+                await self._on_conflict(dc)
             except RuntimeError as exc:
                 if "duplicate" in str(exc) or "<= 0" in str(exc):
                     for sid2 in STRATS:
@@ -393,6 +520,8 @@ class StrategiesHub:
                 try:
                     for w in await self._fetch(sym, sid, 12, is_idx):
                         self.status["data"].setdefault("warnings", []).append(w)
+                except DuplicateConflict as dc:
+                    await self._on_conflict(dc)
                 except RuntimeError as exc:
                     if "duplicate" in str(exc) or "<= 0" in str(exc):
                         for s2 in STRATS:
@@ -453,6 +582,13 @@ class StrategiesHub:
                     except Exception as exc:
                         self.status["errors"] = [f"symbol mapping: {exc}"]
                 await self.backfill()
+            guard = await self._blocked_guard()
+            if guard:
+                for sid in STRATS:
+                    if self.state[sid]["status"] != "HALTED":
+                        self._halt(sid, guard)
+                        await self._save_state(sid)
+                return
             for sid in STRATS:
                 if self.state[sid]["status"] == "WAITING_GO_LIVE":
                     await self._try_go_live(sid, now, fetch)
@@ -473,6 +609,12 @@ class StrategiesHub:
             for T in due:
                 info = await self._ensure_session(T, now) if fetch else \
                     await self._readiness_no_fetch(T, now)
+                guard = await self._blocked_guard()
+                if guard:
+                    for sid in live:
+                        self._halt(sid, guard)
+                        await self._save_state(sid)
+                    return
                 if info.get("fatal"):
                     for sid in live:
                         self._halt(sid, f"no usable daily bars for {T} by the "
@@ -543,6 +685,11 @@ class StrategiesHub:
         G = self._last_started(now)
         info = await self._ensure_session(G, now) if fetch else \
             await self._readiness_no_fetch(G, now)
+        guard = await self._blocked_guard()
+        if guard:
+            self._halt(sid, guard)
+            await self._save_state(sid)
+            return
         if not info["ready"]:
             self.status["data"]["go_live_wait"] = info
             return
@@ -1230,7 +1377,8 @@ class StrategiesHub:
                                                 and s not in U.EXCLUDED),
                          "left_but_held": sorted(s for s in self._held()
                                                  if not (rows.get(s) or {}).get("active")),
-                         "last_applied": last_applied},
+                         "last_applied": last_applied,
+                         "set_aside": self.blocked},
             "index_map": imap, "index_last_bar": idx_last, "uploads": ups,
             "audit": audit, "corp_actions": corp, "db_path": self.db_path,
             "known_differences": KNOWN_DIFFERENCES, "build": S23_BUILD,

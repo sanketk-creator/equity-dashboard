@@ -254,6 +254,7 @@ function universe(){
       <div class="row" style="margin:0"><span>${u.active} active · ${u.tradable} tradable · ${u.sector_mapped} in the 8 sectors · last update ${esc(u.last_applied||"seed list 30 Oct 2026")}</span></div>
       ${u.unmapped_ids.length?`<div class="banner bad">No Dhan security id yet: ${u.unmapped_ids.slice(0,40).map(esc).join(", ")}${u.unmapped_ids.length>40?" …":""}</div>`:""}
       ${u.left_but_held.length?`<div class="note">Held but no longer in the index: ${u.left_but_held.map(esc).join(", ")}</div>`:""}
+      ${setAsideHtml(u.set_aside)}
       <div class="muted" style="margin-top:10px">Monthly update: open NSE's ind_nifty500list in Excel or Notepad, press Ctrl+A then Ctrl+C, and paste everything (including the header row) here.</div>
       <textarea id="upPaste" placeholder="Company Name,Industry,Symbol,Series,ISIN Code&#10;…" style="width:100%;min-height:140px"></textarea>
       <div class="row"><button class="act" id="pasteBtn">Check pasted list</button><span id="pasteCount" class="muted"></span><span id="upMsg0" class="muted"></span></div>
@@ -274,6 +275,13 @@ function universe(){
       <div class="note">Applying adjusts shares, entry price, ATR, stop and peak for any holding (old state archived) and refetches the back-adjusted history. Factor: bonus a:b → (a+b)/b; split X→Y → X/Y.</div></div>`;
 }
 
+function setAsideHtml(sa){
+  const ks=Object.keys(sa||{}).sort(); if(!ks.length) return "";
+  const rows=ks.map(k=>(sa[k].conflicts||[]).map(c=>(c.rows||[]).map((r,i)=>`<tr><td class="l">${i?"":"<b>"+esc(k)+"</b>"}</td><td>${i?"":esc(c.date)}</td><td>${esc(r.ist||"")}</td><td>${n2(r.o)}</td><td>${n2(r.h)}</td><td>${n2(r.l)}</td><td>${n2(r.c)}</td><td>${r.volume==null?"—":Math.round(r.volume)}</td><td>${i?"":esc(sa[k].since||"")}</td></tr>`).join("")).join("")).join("");
+  return `<div class="banner">Set aside — Dhan sent two different rows for one day, so these are not bought (retried once a day; clean data brings them back): <b>${ks.map(esc).join(", ")}</b></div>
+    <table style="margin-top:6px"><thead><tr><th class="l">Stock</th><th>Day</th><th>Dhan time (IST)</th><th>Open</th><th>High</th><th>Low</th><th>Close</th><th>Volume</th><th>Since</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
 function dataTab(){
   if(!OV) return "";
   const d=OV.data||{}, chk=d.last_session_check||d.go_live_wait||{};
@@ -282,6 +290,7 @@ function dataTab(){
   return `<div class="card"><h3>Strategies</h3>${st}
       <div class="row"><button class="act" id="runNow">Run the daily job now</button><button class="act" id="catchup">Approve catch-up of missed sessions</button><span id="opMsg" class="muted"></span></div>
       <div class="note">Dhan's daily bars arrive the next day (T-1); the job checks every 10 minutes, evaluates once every symbol has the bar (or at 08:45 before the next open with whatever is there, recording what was missing), and fills at that open.</div></div>
+    ${Object.keys((OV.universe||{}).set_aside||{}).length?`<div class="card"><h3>Stocks set aside (conflicting Dhan rows)</h3>${setAsideHtml(OV.universe.set_aside)}</div>`:""}
     <div class="card"><h3>Last data check</h3><pre>${esc(JSON.stringify(chk,null,2))}</pre>
       ${OV.ltp_error?`<div class="note down">Live price display: ${esc(OV.ltp_error)}</div>`:""}
       <div class="note">Database: ${esc(OV.db_path)} (separate from Strategy 1).</div></div>

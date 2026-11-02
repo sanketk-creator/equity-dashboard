@@ -306,3 +306,130 @@ def test_instrument_list_maps_equities_and_the_nine_indices_in_one_download(monk
     finally:
         h.store.close()
         loop.close()
+
+
+# ------------------------------------------------ conflicting duplicate rows
+# Operator rule, 2 Nov 2026: two DIFFERENT rows for one date set that one
+# stock aside (not bought); identical rows are merged; a HELD stock with
+# conflicting rows halts only the strategy holding it; too many set aside
+# (>5% of the list) halts both.
+
+def _fake_dhan(monkeypatch, h, H, conflict_syms, upto):
+    from backend import creds
+    monkeypatch.setattr(type(creds.current), "ok", property(lambda self: True))
+    h.status["mapped"] = True
+    rows = {r["security_id"]: r["symbol"]
+            for r in asyncio.new_event_loop().run_until_complete(
+                h.store.q("SELECT symbol,security_id FROM universe"))}
+    ds = [d for d in DATES if d <= upto]
+
+    async def daily(sid, n=330):
+        s = rows[str(sid)]
+        out = [dict(bar(s, DATES.index(d), d), ts=0, ist=d + " 00:00:00")
+               for d in ds[-n:]]
+        if s in conflict_syms:
+            k = next(i for i, b in enumerate(out) if b["date"] == "2025-10-20")
+            twin = dict(out[k], c=out[k]["c"] * 1.03, ist="2025-10-20 13:45:00")
+            out.insert(k + 1, twin)
+        return out
+
+    async def index(sid, n=330):
+        name = H.ALL_INDICES[int(sid) - 10]
+        return [idx_bar(name, DATES.index(d), d) for d in ds[-n:]]
+    monkeypatch.setattr(h.rest, "daily_history", daily)
+    monkeypatch.setattr(h.rest, "index_history", index)
+
+
+def test_validate_merges_identical_rows_and_flags_different_ones():
+    from backend.s23 import hub as H
+    b = {"date": "2025-10-21", "o": 10.0, "h": 11.0, "l": 9.0, "c": 10.5, "volume": 5.0}
+    clean, warn, fatal = H.StrategiesHub._validate("X", [b, dict(b)])
+    assert len(clean) == 1 and fatal is None and "identical" in warn[0]
+    with pytest.raises(H.DuplicateConflict) as e:
+        H.StrategiesHub._validate("X", [b, dict(b, c=10.6)])
+    assert e.value.sym == "X" and e.value.conflicts[0]["date"] == "2025-10-21"
+    assert len(e.value.conflicts[0]["rows"]) == 2
+
+
+def test_one_stock_with_conflicting_rows_is_set_aside_and_go_live_proceeds(monkeypatch):
+    h, loop, run, H = make_hub(monkeypatch, "2026-10-30")
+    bad = "IT1"
+    run(h.store.delete_bars(bad))                     # forces its backfill
+    _fake_dhan(monkeypatch, h, H, {bad}, "2026-10-30")
+    monkeypatch.setattr(H, "now_ist", lambda: at("2026-11-02", "08:00"))
+    try:
+        run(h.run_daily(fetch=True))
+        assert bad in h.blocked and h.blocked[bad]["conflicts"][0]["date"] == "2025-10-20"
+        assert run(h.store.bar_counts()).get(bad, 0) == 0        # nothing kept
+        for sid in ("barbell", "sector"):
+            assert h.state[sid]["status"] == "ACTIVE", h.state[sid]["halt_reason"]
+            assert bad not in h.state[sid]["book"]["positions"]
+        o = run(h.store.q("SELECT symbol FROM orders"))
+        assert o and all(r["symbol"] != bad for r in o)
+        ov = run(h.overview())
+        assert bad in ov["universe"]["set_aside"]
+        assert h.state["barbell"]["pending"]                     # it did build
+        # survives a restart
+        h2 = H.StrategiesHub()
+        run(h2.store.set_json("x", 1))
+        assert bad in (run(h2.store.get_json("data_blocked")) or {})
+        # clean data later brings it back (retry next day)
+        _fake_dhan(monkeypatch, h, H, set(), "2026-10-30")
+        monkeypatch.setattr(H, "now_ist", lambda: at("2026-11-03", "07:00"))
+        run(h._retry_blocked({}))
+        assert bad not in h.blocked and run(h.store.bar_counts())[bad] > 300
+    finally:
+        loop.close()
+
+
+def test_held_stock_with_conflicting_rows_halts_only_its_strategy(monkeypatch):
+    h, loop, run, H = make_hub(monkeypatch, "2026-10-30")
+    try:
+        bk = h.state["barbell"]["book"]
+        held = "FIN1"
+        bk["positions"][held] = {"symbol": held, "shares": 10}
+        dc = H.DuplicateConflict(held, [{"date": "2026-11-08", "rows": [{}, {}]}])
+        run(h._on_conflict(dc))
+        assert h.state["barbell"]["status"] == "HALTED"
+        assert held in h.state["barbell"]["halt_reason"]
+        assert h.state["sector"]["status"] == "WAITING_GO_LIVE"
+        assert held not in h.blocked
+    finally:
+        loop.close()
+
+
+def test_too_many_set_aside_halts_both(monkeypatch):
+    h, loop, run, H = make_hub(monkeypatch, "2026-10-30")
+    many = set(STOCKS[:4])                            # 4 of 60 > 5%
+    for s in many:
+        run(h.store.delete_bars(s))
+    _fake_dhan(monkeypatch, h, H, many, "2026-10-30")
+    monkeypatch.setattr(H, "now_ist", lambda: at("2026-11-02", "08:00"))
+    try:
+        run(h.run_daily(fetch=True))
+        for sid in ("barbell", "sector"):
+            assert h.state[sid]["status"] == "HALTED"
+            assert "two different rows" in h.state[sid]["halt_reason"]
+            assert not h.state[sid]["pending"]
+    finally:
+        loop.close()
+
+
+def test_old_any_duplicate_halt_is_lifted_on_restart_when_nothing_is_held(monkeypatch):
+    h, loop, run, H = make_hub(monkeypatch, "2026-10-30")
+    try:
+        for sid in ("barbell", "sector"):
+            h._halt(sid, "data: TMPV: duplicate bars for 2025-10-21")
+            run(h._save_state(sid))
+        h2 = H.StrategiesHub()
+        for sid in ("barbell", "sector"):
+            st = run(h2.store.get_json(f"state:{sid}"))
+            h2.state[sid] = {**H.blank_state(sid), **st}
+        run(h2._clear_old_duplicate_halts())
+        for sid in ("barbell", "sector"):
+            assert h2.state[sid]["status"] == "WAITING_GO_LIVE"
+            assert h2.state[sid]["halt_reason"] is None
+        a = run(h2.store.q("SELECT kind FROM audit_log WHERE kind='halt_lifted_duplicate_rule'"))
+        assert len(a) == 2
+    finally:
+        loop.close()
