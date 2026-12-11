@@ -556,6 +556,11 @@ class EquityHub:
             await asyncio.sleep(0.35)
 
     async def _reapply_volume_factors(self, symbol: str) -> None:
+        if provider.is_kite():
+            # Kite's daily volume is already split/bonus-adjusted (TECHM 1:1
+            # bonus, 2026-11-30: Kite pre-ex volume = 2 x NSE's). Scaling it
+            # again would double-adjust volume_adj.
+            return
         for a in await self.store.corp_actions("applied"):
             if a["symbol"] == symbol and a["factor"] and not a["skip_volume"]:
                 await self.store.scale_volume_adj_before(
@@ -1091,7 +1096,7 @@ class EquityHub:
             raise ValueError("no valid rows found")
         total, latest = 0, "1970-01-01"
         for sym, bars in by_symbol.items():
-            await self.store.upsert_bars(sym, bars)
+            await self.store.upsert_bars(sym, bars, overwrite=True)   # operator import: explicit
             total += len(bars)
             latest = max(latest, max(b["date"] for b in bars))
         log.info("Imported %d bars for %d symbols (latest %s, %d bad rows)",
@@ -1161,7 +1166,7 @@ class EquityHub:
                     e["atr"] /= f
         if pre:
             await self.store.set_json(f"corp_action_prestate:{action_id}", pre)
-        if not a["skip_volume"]:
+        if not a["skip_volume"] and not provider.is_kite():
             await self.store.scale_volume_adj_before(sym, ex, f)
         await self.store.update_corp_action(
             action_id, status="applied", applied_at=now_ist().isoformat())

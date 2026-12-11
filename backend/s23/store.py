@@ -140,13 +140,22 @@ class Store:
 
     # ---- bars ---------------------------------------------------------------
 
-    async def upsert_bars(self, symbol: str, bars: list[dict]) -> None:
+    async def upsert_bars(self, symbol: str, bars: list[dict],
+                          overwrite: bool | None = None) -> None:
+        """Kite never overwrites a stored bar (it back-adjusts history for
+        dividends); it only adds new dates. Dhan overwrites as before. See
+        backend/storage.py upsert_bars."""
+        from .. import provider
+        if overwrite is None:
+            overwrite = not provider.is_kite()
         rows = [(symbol, b["date"], b["o"], b["h"], b["l"], b["c"], b.get("volume"))
                 for b in bars]
+        tail = ("ON CONFLICT(symbol,date) DO UPDATE SET o=excluded.o,h=excluded.h,"
+                "l=excluded.l,c=excluded.c,volume=excluded.volume"
+                if overwrite else "ON CONFLICT(symbol,date) DO NOTHING")
         await self.tx(lambda c: c.executemany(
-            "INSERT INTO bars(symbol,date,o,h,l,c,volume) VALUES(?,?,?,?,?,?,?) "
-            "ON CONFLICT(symbol,date) DO UPDATE SET o=excluded.o,h=excluded.h,"
-            "l=excluded.l,c=excluded.c,volume=excluded.volume", rows))
+            "INSERT INTO bars(symbol,date,o,h,l,c,volume) VALUES(?,?,?,?,?,?,?) " + tail,
+            rows))
 
     async def bars_upto(self, symbol: str, date: str, limit: int = 420) -> list[dict]:
         rows = await self.q("SELECT date,o,h,l,c,volume FROM bars WHERE symbol=? "

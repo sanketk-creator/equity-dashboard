@@ -34,7 +34,10 @@ DUMP = HEADER + "\n".join([
     "111,1,SMALLCO-BE,SMALLCO,0,,0,0.01,1,EQ,NSE,NSE",          # BE only -> used
     "222,2,INFY-BE,INFOSYS,0,,0,0.01,1,EQ,NSE,NSE",             # EQ exists -> ignored
     "333,3,GOLDBEES,GOLD ETF,0,,0,0.01,1,EQ,NSE,NSE",
-    "444,4,SOMEBOND-N1,BOND,0,,0,0.01,1,EQ,NSE,NSE",            # other series -> ignored
+    "444,4,SOMEBOND-N1,BOND,0,,0,0.01,1,EQ,NSE,NSE",            # series variant -> fallback
+    "16669,65,BAJAJ-AUTO,BAJAJ AUTO,0,,0,0.5,1,EQ,NSE,NSE",      # hyphen is part of the symbol
+    "555,5,NAM-INDIA,NIPPON AMC,0,,0,0.05,1,EQ,NSE,NSE",
+    "666,6,EMBASSY-RR,EMBASSY REIT,0,,0,0.01,1,EQ,NSE,NSE",
     "256265,1001,NIFTY 50,NIFTY 50,0,,0,0,0,EQ,INDICES,NSE",
     "268041,1047,NIFTY 500,NIFTY 500,0,,0,0,0,EQ,INDICES,NSE",
     "263433,1029,NIFTY AUTO,NIFTY AUTO,0,,0,0,0,EQ,INDICES,NSE",
@@ -95,7 +98,8 @@ def test_parse_instruments_equities_indices_and_series_rule():
     eq, idx, tok2key = parse_instruments(DUMP)
     assert eq["RELIANCE"] == "738561" and eq["INFY"] == "408065"
     assert eq["SMALLCO"] == "111"                    # BE used when no EQ listing
-    assert "SOMEBOND-N1" not in eq and "SOMEBOND" not in eq
+    assert "SOMEBOND-N1" not in eq and eq["SOMEBOND"] == "444"
+    assert eq["BAJAJ-AUTO"] == "16669" and eq["NAM-INDIA"] == "555" and eq["EMBASSY"] == "666"
     assert idx["NIFTY 50"] == "256265" and idx["NIFTY 500"] == "268041"
     assert "NIFTY26DECFUT" not in eq and "999" not in tok2key
     assert tok2key["408065"] == "NSE:INFY" and tok2key["256265"] == "NSE:NIFTY 50"
@@ -285,3 +289,48 @@ def test_kite_login_cap_survives_a_restart(monkeypatch):
             run(h._kite_token_step())
         h.store.close()
     assert len(calls) == cfg.KITE_MAX_AUTO_ATTEMPTS == 2
+
+
+def test_kite_never_overwrites_stored_bars_but_adds_new_dates(monkeypatch):
+    """Kite back-adjusts history for dividends (INFY 2026-10-30: NSE 1185.0,
+    Kite 1158.5). Stored bars must stay as they are; only new dates are added."""
+    monkeypatch.setattr(cfg, "DB_PATH", os.path.join(tempfile.mkdtemp(), "equity.db"))
+    from backend.storage import Storage
+    from backend.s23.store import Store
+    run = asyncio.new_event_loop().run_until_complete
+    s1 = Storage(cfg.DB_PATH)
+    s23 = Store(os.path.join(tempfile.mkdtemp(), "strategies.db"))
+    old = {"date": "2026-10-30", "o": 1190, "h": 1195, "l": 1180, "c": 1185.0, "volume": 13030713}
+    for st in (s1, s23):
+        run(st.upsert_bars("INFY", [old]))                       # Dhan mode: written
+    monkeypatch.setattr(cfg, "DATA_PROVIDER", "kite")
+    kite = [{**old, "c": 1158.5, "o": 1163}, {"date": "2026-11-03", "o": 1150, "h": 1152,
+                                             "l": 1140, "c": 1148.1, "volume": 10495455}]
+    for st in (s1, s23):
+        run(st.upsert_bars("INFY", kite))
+    got1 = {b["date"]: b["c"] for b in run(s1.bars_for("INFY", 10))}
+    got2 = {b["date"]: b["c"] for b in run(s23.q("SELECT date,c FROM bars WHERE symbol='INFY'"))}
+    assert got1 == got2 == {"2026-10-30": 1185.0, "2026-11-03": 1148.1}
+    run(s1.upsert_bars("INFY", [{**old, "c": 1.0}], overwrite=True))   # operator import
+    assert {b["date"]: b["c"] for b in run(s1.bars_for("INFY", 10))}["2026-10-30"] == 1.0
+
+
+def test_kite_mode_does_not_rescale_volume_already_adjusted_by_kite(monkeypatch):
+    monkeypatch.setattr(cfg, "DB_PATH", os.path.join(tempfile.mkdtemp(), "equity.db"))
+    from backend import hub as HUB
+    h = HUB.EquityHub()
+    run = asyncio.new_event_loop().run_until_complete
+    called = []
+
+    async def scale(*a):
+        called.append(a)
+
+    async def acts(status):
+        return [{"symbol": "TECHM", "factor": 2.0, "skip_volume": 0, "ex_date": "2026-11-30"}]
+    monkeypatch.setattr(h.store, "scale_volume_adj_before", scale)
+    monkeypatch.setattr(h.store, "corp_actions", acts)
+    run(h._reapply_volume_factors("TECHM"))
+    assert len(called) == 1                                      # Dhan: scaled
+    monkeypatch.setattr(cfg, "DATA_PROVIDER", "kite")
+    run(h._reapply_volume_factors("TECHM"))
+    assert len(called) == 1                                      # Kite: already adjusted

@@ -142,16 +142,28 @@ class Storage:
 
     # ---- bars ----------------------------------------------------------------
 
-    async def upsert_bars(self, symbol: str, bars: list[dict]) -> None:
+    async def upsert_bars(self, symbol: str, bars: list[dict],
+                          overwrite: bool | None = None) -> None:
+        """overwrite=None: the provider decides. Dhan bars overwrite (its daily
+        API is raw NSE and final). KITE NEVER OVERWRITES a stored bar: Kite
+        back-adjusts history for dividends (and splits/bonuses) — re-writing
+        old dates would put a fake price step inside the stored series and
+        drift it away from the backtest's dividend-unadjusted prices. Kite only
+        ADDS dates the store does not have (each new bar is raw NSE)."""
+        from . import provider
+        if overwrite is None:
+            overwrite = not provider.is_kite()
         rows = [(symbol, b["date"], b["o"], b["h"], b["l"], b["c"],
                  b.get("volume"), b.get("volume_adj", b.get("volume")))
                 for b in bars]
+        tail = ("ON CONFLICT(symbol,date) DO UPDATE SET "
+                "o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,"
+                "volume=excluded.volume,volume_adj=excluded.volume_adj"
+                if overwrite else "ON CONFLICT(symbol,date) DO NOTHING")
         await asyncio.to_thread(
             self._many,
             "INSERT INTO bars(symbol,date,o,h,l,c,volume,volume_adj) "
-            "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(symbol,date) DO UPDATE SET "
-            "o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,"
-            "volume=excluded.volume,volume_adj=excluded.volume_adj", rows)
+            "VALUES(?,?,?,?,?,?,?,?) " + tail, rows)
 
     async def bars_for(self, symbol: str, limit: int = 400) -> list[dict]:
         rows = await asyncio.to_thread(

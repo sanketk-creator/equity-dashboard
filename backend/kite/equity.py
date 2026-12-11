@@ -68,13 +68,15 @@ _MASTER_LOCK = asyncio.Lock()
 def parse_instruments(text: str) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     """Kite's NSE instruments CSV -> (equities, indices, token -> 'NSE:SYMBOL').
 
-    equities: tradingsymbol -> token for instrument_type EQ on segment NSE. An
-              EQ-series symbol wins; a BE-series one ('SYM-BE') is used only
-              when the stock has no plain listing (Dhan's map took EQ or BE).
+    equities: tradingsymbol -> token for instrument_type EQ on segment NSE. A
+              plain symbol wins (hyphens are legal: BAJAJ-AUTO, NAM-INDIA);
+              a 2-letter tail is a series variant ('SYM-BE', 'SYM-RR'), used
+              only when the stock has no plain listing — BE first.
     indices:  upper-case tradingsymbol -> token for segment INDICES.
     """
     eq: dict[str, str] = {}
     be: dict[str, str] = {}
+    alt: dict[str, str] = {}
     idx: dict[str, str] = {}
     tok2key: dict[str, str] = {}
     for row in csv.DictReader(io.StringIO(text)):
@@ -89,13 +91,16 @@ def parse_instruments(text: str) -> tuple[dict[str, str], dict[str, str], dict[s
                 tok2key[tok] = f"NSE:{sym}"
             elif seg == "NSE" and (row.get("instrument_type") or "").strip().upper() == "EQ":
                 tok2key[tok] = f"NSE:{sym}"
-                if sym.endswith("-BE"):
-                    be.setdefault(sym[:-3], tok)
-                elif "-" not in sym:
+                base, _, tail = sym.rpartition("-")
+                if base and len(tail) == 2:          # a series variant: SYM-BE, SYM-RR, SYM-N1 ...
+                    (be if tail == "BE" else alt).setdefault(base, tok)
+                else:                                # EQ series, incl. BAJAJ-AUTO / NAM-INDIA
                     eq.setdefault(sym, tok)
         except Exception:                      # one bad row never kills the map
             continue
     for s, t in be.items():
+        eq.setdefault(s, t)
+    for s, t in alt.items():                         # e.g. REITs/InvITs (-RR / -IV)
         eq.setdefault(s, t)
     return eq, idx, tok2key
 
