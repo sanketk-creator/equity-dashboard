@@ -104,6 +104,18 @@ class DhanRest:
             await asyncio.sleep(0.4)
         return out
 
+    async def ltp(self, security_ids: list[str]) -> dict[str, float]:
+        """Last traded price per security id (display marks only)."""
+        if not security_ids:
+            return {}
+        r = await self._client.post(f"{BASE}/marketfeed/ltp",
+                                    json={"NSE_EQ": [int(i) for i in security_ids]},
+                                    headers=self._headers())
+        r.raise_for_status()
+        data = (r.json().get("data") or {}).get("NSE_EQ") or {}
+        return {str(sid): float(q["last_price"]) for sid, q in data.items()
+                if q.get("last_price")}
+
     # ----------------------------------------------------------- scrip master
 
     async def scrip_master_nse_eq(self) -> dict[str, str]:

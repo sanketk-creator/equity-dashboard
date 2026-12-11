@@ -22,3 +22,16 @@ services:
         sync: false
       - key: ADMIN_PASSWORD
         sync: false
+      # Market-data provider: dhan (default) | kite. See SETUP.md "Kite".
+      - key: DATA_PROVIDER          # unset = dhan
+        sync: false
+      - key: KITE_API_KEY
+        sync: false
+      - key: KITE_API_SECRET
+        sync: false
+      - key: KITE_USER_ID
+        sync: false
+      - key: KITE_PASSWORD
+        sync: false
+      - key: KITE_TOTP_SECRET
+        sync: false

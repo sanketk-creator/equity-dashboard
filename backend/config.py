@@ -14,13 +14,47 @@ from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
 
-BUILD = "2026-10-22-equity-v6-hourly"
+BUILD = "2026-12-11-equity-v7-kite"
 
 # --- Dhan credentials (same pattern as the options dashboards) --------------
 DHAN_CLIENT_ID = os.getenv("DHAN_CLIENT_ID", "").strip()
 DHAN_ACCESS_TOKEN = os.getenv("DHAN_ACCESS_TOKEN", "").strip()
 
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "").strip()
+
+# --- Market-data provider ------------------------------------------------------
+# "dhan" (default, unchanged behaviour) or "kite". The provider supplies daily
+# bars, the official 09:15 opens, the live feed and LTPs; strategy logic,
+# timings and books do not depend on it. With KITE_* set but the provider
+# still "dhan", the Kite session logs in anyway so the parity check can run.
+DATA_PROVIDER = (os.getenv("DATA_PROVIDER", "dhan").strip().lower() or "dhan")
+if DATA_PROVIDER not in ("dhan", "kite"):
+    raise RuntimeError(f"DATA_PROVIDER must be 'dhan' or 'kite', not {DATA_PROVIDER!r}")
+
+KITE_API_KEY = os.getenv("KITE_API_KEY", "").strip()
+KITE_API_SECRET = os.getenv("KITE_API_SECRET", "").strip()
+KITE_USER_ID = os.getenv("KITE_USER_ID", "").strip()
+KITE_PASSWORD = os.getenv("KITE_PASSWORD", "").strip()
+KITE_TOTP_SECRET = os.getenv("KITE_TOTP_SECRET", "").strip().replace(" ", "")
+KITE_API_BASE = "https://api.kite.trade"
+KITE_LOGIN_BASE = "https://kite.zerodha.com"
+KITE_WS_URL = "wss://ws.kite.trade"
+# Kite tokens die at 06:00 IST every day (SEBI). The automated login runs from
+# this time — well before S2/S3's 08:45 readiness deadline and S1's 09:05
+# freeze alert — and at most KITE_MAX_AUTO_ATTEMPTS times a day, because
+# Zerodha locks the account after three failed 2FA attempts.
+KITE_LOGIN_AFTER = os.getenv("KITE_LOGIN_AFTER", "06:35").strip()
+KITE_MAX_AUTO_ATTEMPTS = int(os.getenv("KITE_MAX_AUTO_ATTEMPTS", "2"))
+KITE_TOKEN_CACHE = os.getenv("KITE_TOKEN_CACHE", "").strip()
+
+
+def kite_api_configured() -> bool:
+    return bool(KITE_API_KEY and KITE_API_SECRET)
+
+
+def kite_auto_login_configured() -> bool:
+    return bool(kite_api_configured() and KITE_USER_ID and KITE_PASSWORD
+                and KITE_TOTP_SECRET)
 
 DB_PATH = os.getenv("DB_PATH", "./data/equity.db")
 
@@ -109,6 +143,8 @@ def feed_url() -> str:
 # against: the price index understates the benchmark by roughly 1.2-1.5%/yr of
 # dividends. Labelled as such everywhere it is drawn.
 BENCHMARK_SECURITY_ID = int(os.getenv("BENCHMARK_SECURITY_ID", "13"))
+# The same index by NAME in Kite's instruments dump (segment INDICES).
+BENCHMARK_KITE_NAME = "NIFTY 50"
 BENCHMARK_LABEL = "NIFTY 50 (price index, not TRI)"
 
 # --- Universe seed (the user's 21 Oct 2026 list: 115 symbols) -----------------

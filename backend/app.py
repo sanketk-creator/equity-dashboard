@@ -57,9 +57,14 @@ async def index():
 
 @app.get("/api/health")
 async def health():
+    from .kite.auth import session as kite_session
     return {"ok": True, "build": config.BUILD,
             "boot": hub.status.get("boot"),
-            "credentials": creds.current.ok}
+            "credentials": creds.current.ok,
+            "provider": config.DATA_PROVIDER,
+            "kite_configured": config.kite_api_configured(),
+            "kite_auto_login": config.kite_auto_login_configured(),
+            "kite_token_valid": kite_session.access_token is not None}
 
 
 @app.get("/api/snapshot")
@@ -90,6 +95,60 @@ async def token_refresh(payload: dict):
     except TokenRefreshError as exc:
         raise HTTPException(400, str(exc))
     return {"ok": True, "status": status}
+
+
+# ------------------------------------------------------------------- Kite
+# The Kite session is shared by Strategy 1 and Strategies 2 & 3. Nothing here
+# ever returns a token or a credential.
+
+@app.get("/api/kite/status")
+async def kite_status():
+    from .kite.auth import session as kite_session
+    return {"provider": config.DATA_PROVIDER,
+            "login_url": kite_session.login_url() if config.KITE_API_KEY else None,
+            "parity": hub.kite_parity_summary(),
+            **kite_session.state.public()}
+
+
+@app.post("/api/kite/login")
+async def kite_login(payload: dict):
+    """Run the automated Kite login (user id + password + TOTP) now."""
+    _check_admin(payload)
+    from .kite.auth import KiteAuthError
+    try:
+        return {"ok": True, "status": await hub.kite_login_now()}
+    except KiteAuthError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/kite/request-token")
+async def kite_request_token(payload: dict):
+    """Manual fallback: paste the request_token (or the whole redirect URL)
+    from the Kite login page; it is exchanged server-side."""
+    _check_admin(payload)
+    from .kite.auth import KiteAuthError, session as kite_session
+    try:
+        st = await kite_session.exchange_request_token(str(payload.get("request_token") or ""))
+    except KiteAuthError as exc:
+        raise HTTPException(400, str(exc))
+    await hub._on_kite_token()
+    return {"ok": True, "status": st}
+
+
+@app.post("/api/kite/parity")
+async def kite_parity(payload: dict):
+    """Start the Kite-vs-stored-bars parity check (runs in the background)."""
+    _check_admin(payload)
+    try:
+        started = hub.start_kite_parity(int(payload.get("sessions") or 120))
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True, "started": started}
+
+
+@app.get("/api/kite/parity")
+async def kite_parity_result():
+    return JSONResponse(hub.kite_parity_result())
 
 
 @app.post("/api/params")

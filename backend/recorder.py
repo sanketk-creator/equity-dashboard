@@ -61,6 +61,11 @@ class HourlyRecorder:
         self.dirty_opens.clear()
         self.ticks = 0
         self.late_dropped = 0
+        # Recalibrate the LTT convention every session: a mode learned once per
+        # process went stale on 2026-11-26 (every tick shifted 5.5h, zero
+        # hourly bars). Calibration takes ~20 fresh ticks.
+        self.ltt_mode = None
+        self._votes = []
 
     def lock_through(self, closed: int) -> None:
         self.locked = max(self.locked, closed)

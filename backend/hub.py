@@ -33,10 +33,9 @@ import logging
 import time
 from datetime import datetime, timedelta
 
-from . import config, creds, engine, intraday
+from . import config, creds, engine, intraday, provider
 from .engine import Book
 from .recorder import HourlyRecorder
-from .rest import DhanRest
 from .storage import Storage
 
 log = logging.getLogger("equity.hub")
@@ -63,7 +62,7 @@ def stale_plan_from(result: dict) -> dict:
 class EquityHub:
     def __init__(self):
         self.store = Storage(config.DB_PATH)
-        self.rest = DhanRest()
+        self.rest = provider.make_rest()           # DhanRest, or Kite with the same methods
         self.params: dict = dict(config.STRATEGY_PARAMS)
         mh = int(self.params["max_holdings"])
         self.book: Book = Book(starting_capital=config.STARTING_CAPITAL,
@@ -83,6 +82,10 @@ class EquityHub:
         self._opens_fetched: str | None = None
         self._opens_last_try = 0.0
         self._daily_lock = asyncio.Lock()
+        self._kite_attempts: dict[str, int] = {}
+        self._kite_last_try = 0.0
+        self._kite_cache_tried = False
+        self._bench_id_cache: str | None = None
         self._freezing = False                     # mid-commit: don't redraw
         self.status: dict = {"boot": "starting", "last_eod": None,
                              "go_live": None, "first_session": None,
@@ -109,6 +112,11 @@ class EquityHub:
         await self._seed_constituents()
         await self._restore_state()
         await self._load_saved_token()
+        if config.kite_api_configured():
+            from .kite.auth import session as kite_session
+            self._kite_cache_tried = True
+            if kite_session.load_cache():
+                log.info("Kite token restored from the disk cache at boot")
         self._tasks.append(asyncio.create_task(self._token_loop(), name="token"))
         self._tasks.append(asyncio.create_task(self._boot_data(), name="bootdata"))
         self._tasks.append(asyncio.create_task(self._session_loop(), name="session"))
@@ -243,15 +251,182 @@ class EquityHub:
         await self.update_credentials(result["access_token"], source="auto")
         return creds.current.status()
 
+    # -------------------------------------------------------------- kite token
+
+    async def _on_kite_token(self) -> None:
+        """A fresh Kite token: the feed redials with it, and anything that
+        stalled for want of one (mapping, backfill, the daily job) reruns."""
+        if not provider.is_kite():
+            return
+        if self.feed is not None:
+            await self.feed.reconnect()
+        if self.status["boot"].startswith("boot error") or self.unmapped \
+                or not self.symbol_ids or self.status["boot"] != "ready":
+            self._tasks.append(asyncio.create_task(self._boot_data(),
+                                                   name="bootdata-kite"))
+        else:
+            if self.feed is None:
+                self._tasks.append(asyncio.create_task(self._start_feed(),
+                                                       name="feed-start-kite"))
+            await self.run_daily()
+
+    async def kite_login_now(self) -> dict:
+        """Operator button: run the automated Kite login once, now."""
+        from .kite.auth import session
+        if not config.kite_auto_login_configured():
+            from .kite.auth import KiteAuthError
+            raise KiteAuthError("Automated login needs KITE_API_KEY, KITE_API_SECRET, "
+                                "KITE_USER_ID, KITE_PASSWORD and KITE_TOTP_SECRET in Render.")
+        self._kite_last_try = time.time()
+        result = await session.login_automated()
+        await self._on_kite_token()
+        return result
+
+    async def _kite_token_step(self) -> None:
+        """Keep a valid Kite token. Runs whenever KITE_* is configured — even
+        with DATA_PROVIDER=dhan, so the parity check can run before cutover.
+        Automated attempts are capped per day (Zerodha locks an account after
+        three failed 2FA attempts) and skipped between 05:00 and
+        KITE_LOGIN_AFTER (the token dies at 06:00 anyway)."""
+        from .kite.auth import KiteAuthError, session
+        if not config.kite_api_configured() or session.access_token:
+            return
+        if not self._kite_cache_tried:
+            self._kite_cache_tried = True
+            if session.load_cache():
+                log.info("Kite token restored from the disk cache")
+                await self._on_kite_token()
+                return
+        if not config.kite_auto_login_configured():
+            return
+        now = now_ist()
+        hm = now.strftime("%H:%M")
+        if "05:00" <= hm < config.KITE_LOGIN_AFTER:
+            return
+        day = now.date().isoformat()
+        # The daily attempt count is PERSISTED: a restart or crash-loop must
+        # never reset it (three failed 2FA attempts lock the Zerodha account).
+        saved = await self.store.get_meta("kite_login_attempts") or ""
+        sd, _, sn = saved.partition(":")
+        used = int(sn) if sd == day and sn.isdigit() else 0
+        self._kite_attempts = {day: used}
+        if used >= config.KITE_MAX_AUTO_ATTEMPTS:
+            return
+        if time.time() - self._kite_last_try < 600:
+            return
+        self._kite_attempts = {day: used + 1}
+        await self.store.set_meta("kite_login_attempts", f"{day}:{used + 1}")
+        self._kite_last_try = time.time()
+        try:
+            await session.login_automated()
+            log.info("Kite automated login succeeded")
+            await self._on_kite_token()
+        except KiteAuthError as exc:
+            log.warning("Kite automated login failed (%d/%d today): %s",
+                        self._kite_attempts[day], config.KITE_MAX_AUTO_ATTEMPTS, exc)
+
+    # ------------------------------------------------------- kite parity gate
+
+    def start_kite_parity(self, sessions: int = 120) -> bool:
+        from .kite.auth import session
+        if session.access_token is None:
+            raise RuntimeError("No valid Kite token — log in first (Kite card).")
+        if getattr(self, "_parity_task", None) and not self._parity_task.done():
+            return False
+        sessions = max(5, min(int(sessions), 120))
+        self._parity_progress = {"state": "running", "sessions": sessions,
+                                 "started_at": now_ist().isoformat(timespec="seconds")}
+        self._parity_task = asyncio.create_task(self._run_kite_parity(sessions),
+                                                name="kite-parity")
+        return True
+
+    async def _run_kite_parity(self, sessions: int) -> None:
+        from .kite import parity
+        from .kite.equity import KiteEquityRest
+        from .s23.hub import IDX_PREFIX, s23hub
+        from .s23 import universe as U
+        rest = KiteEquityRest()
+        t0 = time.time()
+        try:
+            eq = await rest.scrip_master_nse_eq()
+            idx = {U.norm_index(n): t for n, t in (await rest.index_tokens()).items()}
+            lim = sessions + 10
+            jobs: dict[str, dict] = {}
+
+            def add(name, token, label, bars):
+                j = jobs.setdefault(name, {"name": name, "token": token, "stored": {}})
+                j["stored"][label] = bars
+
+            s1_syms = set(await self._active_symbols()) | self._held_anywhere()
+            for sym in sorted(s1_syms):
+                if sym in eq:
+                    add(sym, eq[sym], "S1", await self.store.bars_for(sym, lim))
+            add("NIFTY 50", idx[U.norm_index(config.BENCHMARK_KITE_NAME)], "S1",
+                await self.store.bars_for(BENCH, lim))
+            st = s23hub.store
+            rows = {r["symbol"]: r for r in await st.q("SELECT symbol, active FROM universe")}
+            s23_syms = {s_ for s_, r in rows.items() if r["active"]} | s23hub._held()
+            for sym in sorted(s23_syms):
+                if sym in eq:
+                    add(sym, eq[sym], "S23", await st.q(
+                        "SELECT date,o,h,l,c,volume FROM bars WHERE symbol=? "
+                        "ORDER BY date DESC LIMIT ?", (sym, lim)))
+            from .s23.hub import ALL_INDICES
+            for n in ALL_INDICES:
+                tok = idx.get(U.norm_index(n))
+                if tok:
+                    add(n, tok, "S23", await st.q(
+                        "SELECT date,o,h,l,c,volume FROM bars WHERE symbol=? "
+                        "ORDER BY date DESC LIMIT ?", (IDX_PREFIX + n, lim)))
+            unmapped = sorted((s1_syms | s23_syms) - set(eq))
+            res = await parity.run(rest, list(jobs.values()), sessions, self._parity_progress)
+            res["summary"]["unmapped_in_kite"] = unmapped
+            res["summary"]["missing_indices"] = [n for n in ALL_INDICES
+                                                 if U.norm_index(n) not in idx]
+            res["elapsed_s"] = round(time.time() - t0, 1)
+            res.pop("_t", None)
+            self._parity_result = res
+            self._parity_progress["state"] = "done"
+        except Exception as exc:
+            log.exception("Kite parity failed")
+            self._parity_progress.update(state="failed", error=f"{type(exc).__name__}: {exc}")
+        finally:
+            await rest.aclose()
+
+    def kite_parity_summary(self) -> dict | None:
+        prog = getattr(self, "_parity_progress", None)
+        res = getattr(self, "_parity_result", None)
+        if prog is None:
+            return None
+        return {**prog, "summary": res["summary"] if res else None,
+                "finished_at": res["finished_at"] if res else None}
+
+    def kite_parity_result(self) -> dict:
+        prog = getattr(self, "_parity_progress", None)
+        res = getattr(self, "_parity_result", None)
+        return {"progress": prog, **(res or {})}
+
     async def _token_loop(self) -> None:
-        """Every 5 minutes: if auto-refresh is configured and the token is
+        """Every minute: keep the Kite session alive (if configured). Every
+        5 minutes: if Dhan auto-refresh is configured and the Dhan token is
         missing, expired or within 3 hours of expiry, fetch a fresh one."""
         from .auth import TokenRefreshError
         from .creds import auto_refresh_configured
         await asyncio.sleep(5)
+        tick = 0
         while True:
             try:
-                if auto_refresh_configured() and (
+                await self._kite_token_step()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Kite token step error")
+            tick += 1
+            if (tick - 1) % 5:
+                await asyncio.sleep(60)
+                continue
+            try:
+                if not provider.is_kite() and auto_refresh_configured() and (
                         not creds.current.access_token
                         or creds.current.expired()
                         or creds.current.expires_within(3 * 3600)):
@@ -268,7 +443,7 @@ class EquityHub:
             except Exception as exc:
                 creds.current.last_refresh_error = f"{type(exc).__name__}: {exc}"
                 log.exception("Token loop error")
-            await asyncio.sleep(300)
+            await asyncio.sleep(60)
 
     # ------------------------------------------------------------ boot data
 
@@ -285,7 +460,40 @@ class EquityHub:
             self.status["boot"] = f"boot error: {exc}"
             log.exception("boot data failed")
 
+    async def _bench_id(self):
+        """NIFTY 50: Dhan id 13, or its Kite token resolved by name (fails loudly)."""
+        if not provider.is_kite():
+            return config.BENCHMARK_SECURITY_ID
+        if self._bench_id_cache is None:
+            self._bench_id_cache = await self.rest.index_token(config.BENCHMARK_KITE_NAME)
+        return self._bench_id_cache
+
+    async def _map_symbols_kite(self) -> None:
+        """Kite tokens from today's instruments dump, held IN MEMORY only —
+        the stored Dhan security ids are never touched (switching back is one
+        env flag)."""
+        cons = await self.store.constituents()
+        if not creds.current.ok:
+            self.status["errors"] = ["No Kite session — cannot map symbols"]
+            return
+        master = await self.rest.scrip_master_nse_eq()
+        self.symbol_ids = {}
+        self.unmapped = []
+        for c in cons:
+            tok = master.get(c["symbol"])
+            if tok:
+                self.symbol_ids[c["symbol"]] = str(tok)
+            else:
+                self.unmapped.append(c["symbol"])
+        if self.unmapped:
+            log.warning("Unmapped symbols (not in Kite's NSE equities): %s",
+                        ", ".join(self.unmapped))
+        self.id_to_symbol = {sid: s for s, sid in self.symbol_ids.items()}
+
     async def _map_symbols(self) -> None:
+        if provider.is_kite():
+            await self._map_symbols_kite()
+            return
         cons = await self.store.constituents()
         missing = [c["symbol"] for c in cons if not c["security_id"]]
         if missing and creds.current.ok:
@@ -322,7 +530,7 @@ class EquityHub:
         if not creds.current.ok:
             return
         try:
-            bench = await self.rest.index_history(config.BENCHMARK_SECURITY_ID,
+            bench = await self.rest.index_history(await self._bench_id(),
                                                   config.BACKFILL_SESSIONS)
             await self.store.upsert_bars(BENCH, bench)
         except Exception as exc:
@@ -358,6 +566,9 @@ class EquityHub:
     async def _start_feed(self) -> None:
         if not creds.current.ok or not self.symbol_ids:
             return
+        if provider.is_kite():
+            await self._start_kite_feed()
+            return
         from .feed import DhanFeed, Instrument
         if self.feed is None:
             self.feed = DhanFeed(self._on_tick)
@@ -367,6 +578,28 @@ class EquityHub:
                if s in self.symbol_ids]
         await self.feed.subscribe(ins, config.REQ_SUBSCRIBE_QUOTE)
         log.info("Feed: %d equities on quote packets", len(ins))
+
+    async def _start_kite_feed(self) -> None:
+        """Kite websocket in FULL mode: the only mode whose equity packet
+        carries the last-trade time the recorder buckets hours by."""
+        from .kite.auth import session
+        from .kite.feed import KiteFeed
+        if self.feed is None:
+            self.feed = KiteFeed(on_tick=self._on_kite_tick,
+                                 token_provider=lambda: session.access_token)
+            self.feed.start()
+        wanted = set(await self._active_symbols()) | self._held_anywhere()
+        toks = [int(self.symbol_ids[s]) for s in wanted if s in self.symbol_ids]
+        await self.feed.subscribe(toks)
+        log.info("Kite feed: %d equities in full mode", len(toks))
+
+    async def _on_kite_tick(self, tick) -> None:
+        if tick.is_index or tick.mode != "full":
+            return                                  # no LTT -> cannot place it in an hour
+        sym = self.id_to_symbol.get(str(tick.token))
+        if not sym:
+            return
+        self.recorder.on_trade(sym, tick.ltp, tick.last_trade_time, tick.open or None)
 
     def _on_tick(self, tick) -> None:
         if tick.kind not in ("ticker", "quote", "full"):
@@ -588,7 +821,7 @@ class EquityHub:
         st = {"state": "checking", "checked_at": now.isoformat()}
         if fetch and creds.current.ok:
             try:
-                bench = await self.rest.index_history(config.BENCHMARK_SECURITY_ID, 12)
+                bench = await self.rest.index_history(await self._bench_id(), 12)
                 await self.store.upsert_bars(BENCH, bench)
                 self.status["errors"] = []
             except Exception as exc:
@@ -1050,7 +1283,8 @@ class EquityHub:
                 "connected": self.feed.connected,
                 "reconnects": self.feed.reconnects,
                 "last_error": self.feed.last_error,
-                "instruments": self.feed.tracked_count()},
+                "instruments": self.feed.tracked_count(),
+                "provider": config.DATA_PROVIDER},
             "shadow": {"book": self.shadow_book.to_record(),
                        "equity": self.shadow_book.equity(marks) if marks else None,
                        "plan": self.shadow_plan},

@@ -82,13 +82,44 @@ document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>{
   render();
 });
 
+let KITE=null;
+function kiteCard(){
+  const k=KITE; if(!k) return "";
+  const p=k.parity||null, sm=p&&p.summary;
+  const par=!p?"not run yet":p.state==="running"?`running ${(p.done??0)}/${(p.total??"?")} series…`
+    :p.state==="failed"?`FAILED: ${esc(p.error||"")}`
+    :sm?`${sm.series} series, ${sm.sessions_compared} bars — price mismatches ${sm.price_mismatch_count}, volume mismatches ${sm.volume_mismatch_count}, missing in Kite ${sm.missing_in_kite_series.length}, unmapped ${(sm.unmapped_in_kite||[]).length}${sm.all_prices_match?" — PRICES MATCH":""} (${esc(p.finished_at||"")})`:"";
+  return `<div class="card"><h3>Kite (Zerodha) data provider</h3>
+    <div class="kv" style="margin-top:8px">
+      <div><div class="muted">Active provider</div><div class="${k.provider==="kite"?"ok":""}">${esc(k.provider)}</div></div>
+      <div><div class="muted">Kite session</div><div class="${k.valid?"ok":"bad"}">${k.valid?"valid until "+esc(k.expires_at||""):"no valid token"}${k.source?" ("+esc(k.source)+")":""}</div></div>
+      <div><div class="muted">Auto-login (user id + password + TOTP)</div><div class="${k.auto_login_configured?"ok":"bad"}">${k.auto_login_configured?"configured — runs from 06:35 IST, max 2 tries/day":(k.api_configured?"off — set KITE_USER_ID, KITE_PASSWORD, KITE_TOTP_SECRET":"off — set KITE_API_KEY and KITE_API_SECRET")}</div></div>
+      <div><div class="muted">Last Kite error</div><div class="${k.last_error?"bad":"ok"}">${esc(k.last_error||"none")}</div></div>
+    </div>
+    <div class="row">
+      <button class="act" id="kiteLogin">Run Kite login now</button>
+      ${k.login_url?`<a href="${esc(k.login_url)}" target="_blank" rel="noopener">Kite login page</a>`:""}
+      <input id="kiteReq" placeholder="request_token or redirect URL (manual fallback)" style="width:300px">
+      <button class="act" id="kiteReqSave">Use request_token</button>
+      <span id="kiteMsg" class="muted"></span></div>
+    <div class="row">
+      <button class="act" id="kiteParity">Run parity check (last 120 sessions)</button>
+      <a href="/api/kite/parity" target="_blank">full result (JSON)</a>
+      <span id="parMsg" class="muted"></span></div>
+    <div class="note">Parity: ${par}</div>
+    <div class="note">The provider is chosen by DATA_PROVIDER in Render (dhan | kite). Strategy rules, timings and books do not change with it. Kite tokens die at 06:00 IST daily; the dashboard logs in again by itself. Flip to kite only after the parity check shows prices match.</div>
+  </div>`;
+}
+
 async function poll(){
   try{
     const r=await fetch("/api/snapshot"); SNAP=await r.json();
     $("buildPill").textContent=SNAP.build;
     $("bootPill").textContent=SNAP.status.boot;
     const c=SNAP.credentials;
-    $("tokenPill").textContent=c.configured?(c.expired?"token EXPIRED":"token ok "+(c.expires_in_hours??"?")+"h"):"no token";
+    try{ KITE=await (await fetch("/api/kite/status")).json(); }catch(e){ KITE=null; }
+    const pv=(c.provider||"dhan")==="kite"?"Kite ":"Dhan ";
+    $("tokenPill").textContent=pv+(c.configured?(c.expired?"token EXPIRED":"token ok "+(c.expires_in_hours??"?")+"h"):"no token");
     $("tokenPill").style.color=c.configured&&!c.expired?"var(--up)":"var(--down)";
     render();
   }catch(e){ $("bootPill").textContent="unreachable"; }
@@ -383,6 +414,7 @@ function diag(){
       <div class="note">Bars are built from live trades (open = first trade in the hour; 09:15 = official open; close = last trade before the hour ends) and saved every few seconds, so a restart keeps them.</div></div>
     <div class="card"><h3>Known differences from the backtest (recorded, never silently absorbed)</h3>
     <table style="margin-top:6px"><tbody>${kd}</tbody></table></div>
+    ${kiteCard()}
     <div class="card"><h3>Token & setup</h3>
       <div class="kv" style="margin-top:8px">
         <div><div class="muted">Boot</div><div>${esc(SNAP.status.boot)}</div></div>
@@ -447,6 +479,9 @@ function wire(){
   const ts=$("tokSave"); if(ts) ts.onclick=()=>post("/api/token/update",
     {password:pw(),client_id:$("tokCid").value,access_token:$("tokVal").value},"tokMsg");
   const tr=$("tokRefresh"); if(tr) tr.onclick=()=>post("/api/token/refresh",{password:pw()},"tokMsg");
+  const kl=$("kiteLogin"); if(kl) kl.onclick=()=>post("/api/kite/login",{password:pw()},"kiteMsg");
+  const kr=$("kiteReqSave"); if(kr) kr.onclick=()=>post("/api/kite/request-token",{password:pw(),request_token:$("kiteReq").value},"kiteMsg");
+  const kp=$("kiteParity"); if(kp) kp.onclick=()=>post("/api/kite/parity",{password:pw(),sessions:120},"parMsg");
   const bi=$("barsImport"); if(bi) bi.onclick=()=>{
     const f=$("barsFile").files[0];
     if(!f){ $("barsMsg").textContent="choose the CSV first"; return; }

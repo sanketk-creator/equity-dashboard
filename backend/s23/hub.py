@@ -33,8 +33,7 @@ from datetime import date, datetime, timedelta
 
 import httpx
 
-from .. import config, creds
-from .dhan import S23Rest
+from .. import config, creds, provider
 from . import barbell as BB, sector as SC, universe as U
 from . import indicators as I
 from .book import MAX_PENDING_SESSIONS, Book, Position, execute
@@ -90,7 +89,6 @@ ALL_INDICES = [U.BENCH_INDEX] + [U.SECTOR_INDEX[s] for s in U.SECTORS]
 HISTORY_BARS = 400                     # spec §7.3: load at least 400 days
 READY_DEADLINE = "08:45"               # degrade (proceed, record missing) after
 SCRIP_MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
-BASE = "https://api.dhan.co/v2"
 
 
 def now_ist() -> datetime:
@@ -153,7 +151,10 @@ class StrategiesHub:
         base = os.path.dirname(config.DB_PATH) or "."
         self.db_path = os.path.join(base, "strategies.db")
         self.store = Store(self.db_path)
-        self.rest = S23Rest()                  # Strategy 1's class + raw timestamps, own instance
+        self.rest = provider.make_rest(for_s23=True)   # S23Rest (Dhan) or the Kite adapter
+        # Kite tokens, IN MEMORY only (stored Dhan ids are never overwritten)
+        self.kite_eq: dict[str, str] = {}
+        self.kite_idx: dict[str, str] = {}
         self.http = httpx.AsyncClient(timeout=60.0)
         self.cal = NSECalendar.seed()
         self.state: dict[str, dict] = {sid: blank_state(sid) for sid in STRATS}
@@ -244,7 +245,12 @@ class StrategiesHub:
     # ======================================================= universe data
 
     async def universe_rows(self) -> dict[str, dict]:
-        return {r["symbol"]: r for r in await self.store.q("SELECT * FROM universe")}
+        rows = {r["symbol"]: r for r in await self.store.q("SELECT * FROM universe")}
+        if provider.is_kite():
+            # Every caller reads the provider id from row["security_id"]; with
+            # Kite that is the in-memory token (None until mapped).
+            rows = {s: {**r, "security_id": self.kite_eq.get(s)} for s, r in rows.items()}
+        return rows
 
     async def _tradable(self) -> set[str]:
         return {s for s, r in (await self.universe_rows()).items()
@@ -292,6 +298,9 @@ class StrategiesHub:
     async def map_symbols(self) -> None:
         if not creds.current.ok:
             return
+        if provider.is_kite():
+            await self._map_symbols_kite()
+            return
         rows = await self.universe_rows()
         missing = [s for s, r in rows.items() if not r["security_id"]]
         imap = {r["name"]: r for r in await self.store.q("SELECT * FROM index_map")}
@@ -329,6 +338,21 @@ class StrategiesHub:
                                    "ambiguous" if hits else "not found"))
             await self.store.tx(fn2)
         self.status["mapped"] = True
+
+    async def _map_symbols_kite(self) -> None:
+        """Tokens from Kite's instruments dump: every universe stock by its
+        trading symbol, the 9 indices by name. A missing index fails loudly —
+        Sector Momentum cannot rank without all eight sectors."""
+        eq = await self.rest.scrip_master_nse_eq()
+        idx = {U.norm_index(n): t for n, t in (await self.rest.index_tokens()).items()}
+        self.kite_eq = eq
+        self.kite_idx = {n: idx[U.norm_index(n)] for n in ALL_INDICES
+                         if U.norm_index(n) in idx}
+        missing = [n for n in ALL_INDICES if n not in self.kite_idx]
+        if missing:
+            self.status["errors"] = [f"Kite has no index token for: {', '.join(missing)}"]
+            log.error("Kite index mapping incomplete: %s", missing)
+        self.status["mapped"] = not missing
 
     async def set_index_id(self, name: str, security_id: str) -> None:
         if name not in ALL_INDICES:
@@ -398,6 +422,10 @@ class StrategiesHub:
             sid = (rows.get(s) or {}).get("security_id")
             if sid:
                 out.append((s, sid, False))
+        if provider.is_kite():
+            for n, tok in sorted(self.kite_idx.items()):
+                out.append((IDX_PREFIX + n, tok, True))
+            return out
         for r in await self.store.q("SELECT * FROM index_map WHERE security_id IS NOT NULL"):
             out.append((IDX_PREFIX + r["name"], r["security_id"], True))
         return out
@@ -1112,18 +1140,12 @@ class StrategiesHub:
                if (rows.get(s) or {}).get("security_id")}
         if not ids:
             return
-        r = await self.http.post(f"{BASE}/marketfeed/ltp",
-                                 json={"NSE_EQ": [int(i) for i in ids]},
-                                 headers={"access-token": creds.current.access_token,
-                                          "client-id": creds.current.client_id,
-                                          "Content-Type": "application/json"})
-        r.raise_for_status()
-        data = (r.json().get("data") or {}).get("NSE_EQ") or {}
+        last = await self.rest.ltp(list(ids))
         t = time.time()
-        for sid_, q in data.items():
+        for sid_, px in last.items():
             s = ids.get(str(sid_))
-            if s and q.get("last_price"):
-                self.prices[s] = (float(q["last_price"]), t)
+            if s and px:
+                self.prices[s] = (float(px), t)
         self.status.pop("ltp_error", None)
 
     # ===================================================== operator edits
@@ -1380,6 +1402,8 @@ class StrategiesHub:
                          "last_applied": last_applied,
                          "set_aside": self.blocked},
             "index_map": imap, "index_last_bar": idx_last, "uploads": ups,
+            "provider": config.DATA_PROVIDER,
+            "kite_index_tokens": self.kite_idx if provider.is_kite() else None,
             "audit": audit, "corp_actions": corp, "db_path": self.db_path,
             "known_differences": KNOWN_DIFFERENCES, "build": S23_BUILD,
             "strategies": {sid: {"status": st["status"], "halt_reason": st["halt_reason"],
