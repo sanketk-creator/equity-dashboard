@@ -334,3 +334,33 @@ def test_kite_mode_does_not_rescale_volume_already_adjusted_by_kite(monkeypatch)
     monkeypatch.setattr(cfg, "DATA_PROVIDER", "kite")
     run(h._reapply_volume_factors("TECHM"))
     assert len(called) == 1                                      # Kite: already adjusted
+
+
+def test_unmapped_symbol_does_not_block_freeze_unless_held(monkeypatch):
+    """2026-12-11: ICICIPRULI had Dhan bars to 12-10 but no Kite id, so the
+    12-11 freeze waited for it forever and S1 skipped 12-14."""
+    monkeypatch.setattr(cfg, "DB_PATH", os.path.join(tempfile.mkdtemp(), "equity.db"))
+    from backend import hub as HUB
+    h = HUB.EquityHub()
+    run = asyncio.new_event_loop().run_until_complete
+
+    async def latest():
+        return {"ICICIPRULI": "2026-12-10", "INFY": "2026-12-10", "TCS": "2026-12-11"}
+
+    async def active():
+        return ["ICICIPRULI", "INFY", "TCS"]
+    monkeypatch.setattr(h.store, "latest_bar_dates", latest)
+    monkeypatch.setattr(h, "_active_symbols", active)
+    h.symbol_ids = {"INFY": "1", "TCS": "2"}
+    h.unmapped = ["ICICIPRULI"]
+    missing, no_data = run(h._missing_for("2026-12-11"))
+    assert missing == ["INFY"] and no_data == ["ICICIPRULI"]
+    # mapping failed entirely -> nothing is waived
+    h.symbol_ids = {}
+    missing, _ = run(h._missing_for("2026-12-11"))
+    assert missing == ["ICICIPRULI", "INFY"]
+    # held -> still blocks
+    h.symbol_ids = {"INFY": "1", "TCS": "2"}
+    monkeypatch.setattr(h, "_held_anywhere", lambda: {"ICICIPRULI"})
+    missing, _ = run(h._missing_for("2026-12-11"))
+    assert missing == ["ICICIPRULI", "INFY"]

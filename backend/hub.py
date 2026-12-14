@@ -755,13 +755,22 @@ class EquityHub:
         latest = await self.store.latest_bar_dates()
         floor = (datetime.fromisoformat(date_iso) - timedelta(days=30)).date().isoformat()
         need = set(await self._active_symbols()) | self._held_anywhere()
+        held = self._held_anywhere()
+        # A symbol the provider has no id for can never be fetched: waiting
+        # for it would block every freeze forever (ICICIPRULI after the Kite
+        # switch, 2026-12-11). Unless HELD, it is only reported. A held one
+        # still blocks — its stop cannot be checked without data.
+        unfetchable = set(self.unmapped or []) if self.symbol_ids else set()
         missing, no_data = [], []
         for s in sorted(need):
             d = latest.get(s)
             if d is None or d < floor:
                 no_data.append(s)
             elif d < date_iso:
-                missing.append(s)
+                if s in unfetchable and s not in held:
+                    no_data.append(s)
+                else:
+                    missing.append(s)
         return missing, no_data
 
     @staticmethod
